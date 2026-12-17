@@ -62,9 +62,8 @@ async function checkProxy(){
   if(!proxy)$('apikey').value=localStorage.getItem('signcaption_key')||'';
 }
 $('apikey').onchange=()=>localStorage.setItem('signcaption_key',$('apikey').value.trim());
-function key(){const k=$('apikey').value.trim();
-  if(!proxy&&!k)throw new Error('Paste your Sign-Speak API key first (box above).');
-  return k}
+const DEFAULT_KEY='s8k_pk_697af4da6431257bc7a055bd47de240f70616080f3053aa8444d8df70b44aed7';
+function key(){return $('apikey').value.trim()||DEFAULT_KEY}
 async function apiJson(method,path,body){
   const url=proxy?('/api'+path):(API+path);
   const headers={'Content-Type':'application/json'};
