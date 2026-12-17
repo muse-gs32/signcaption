@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SignCaption — captions for Deaf creators</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:880px;margin:2rem auto;padding:0 1rem;line-height:1.5}
+#drop{border:2px dashed #888;border-radius:12px;padding:2rem;text-align:center;cursor:pointer}
+#drop.over{border-color:#06c;background:#eef6ff}
+video{width:100%;max-height:420px;background:#000;border-radius:8px}
+.seg{display:flex;gap:.6rem;align-items:flex-start;padding:.4rem;border-radius:6px}
+.seg:hover{background:#f2f2f2}.seg.active{background:#fff3bf}
+.seg time{font-variant-numeric:tabular-nums;color:#06c;cursor:pointer;white-space:nowrap}
+.seg textarea{flex:1;font:inherit;border:1px solid transparent;background:transparent;resize:vertical}
+.seg textarea:focus{border-color:#aaa;background:#fff}
+button{font:inherit;padding:.4rem .9rem;border-radius:8px;cursor:pointer}
+#status{font-weight:600;margin:1rem 0}
+.hist li{cursor:pointer;color:#06c}
+#keybox{background:#fff8e1;border:1px solid #e0c36a;border-radius:8px;padding:.8rem 1rem;margin:1rem 0}
+#keybox input{width:100%;font:inherit;padding:.4rem;box-sizing:border-box}
+</style></head><body>
+<h1>SignCaption</h1>
+<p>Upload a sign-language video, get English text, timed captions and a
+downloadable SRT you can edit before posting to YouTube / TikTok.
+Powered by Sign-Speak IRIS 5 (<code>iris.5.glance</code>).</p>
+
+<div id="keybox" hidden>
+  <label>Your Sign-Speak API key (stored only in this browser, sent only to
+  api.sign-speak.com — get one free at client.sign-speak.com):
+  <input id="apikey" type="password" placeholder="s8k_sk_… or s8k_pk_…" autocomplete="off"></label>
+</div>
+
+<div id="drop">Drag &amp; drop your video here, or click to choose
+<input type="file" id="file" accept="video/*" hidden></div>
+<p><button id="sample">▶ Try the sample ASL video</button></p>
+<div id="status"></div>
+<video id="player" controls hidden></video>
+<div id="result" hidden>
+  <h2>Transcript</h2><p id="fulltext"></p>
+  <h2>Captions (click a timestamp to jump, edit text inline)</h2>
+  <div id="segments"></div>
+  <p>
+    <button id="dlSrt">Download SRT (edited)</button>
+    <button id="dlOrig" hidden>Download original SRT from API</button>
+  </p>
+</div>
+<h2>History</h2><ul class="hist" id="history"></ul>
+
+<script>
+const $=id=>document.getElementById(id);
+const API='https://api.sign-speak.com/v1';
+const SAMPLE='https://www.sign-speak.com/slr_ios.mp4';
+let segments=[], translationId=null, captionUrl=null, proxy=false;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function setStatus(s){$('status').textContent=s}
+function errMsg(d,status){
+  if(d&&d.error&&typeof d.error==='object')return d.error.message||d.error.code||status;
+  return (d&&(d.message||d.error))||status}
+async function checkProxy(){
+  try{const r=await fetch('/api/health');const d=await r.json();
+    proxy=!!(r.ok&&d.key_configured)}catch(e){proxy=false}
+  $('keybox').hidden=proxy;
+  if(!proxy)$('apikey').value=localStorage.getItem('signcaption_key')||'';
+}
+$('apikey').onchange=()=>localStorage.setItem('signcaption_key',$('apikey').value.trim());
+function key(){const k=$('apikey').value.trim();
+  if(!proxy&&!k)throw new Error('Paste your Sign-Speak API key first (box above).');
+  return k}
+async function apiJson(method,path,body){
+  const url=proxy?('/api'+path):(API+path);
+  const headers={'Content-Type':'application/json'};
+  if(!proxy)headers['Authorization']='Bearer '+key();
+  const r=await fetch(url,{method,headers,body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(errMsg(d,r.status));
+  return d}
+async function uploadFile(file){
+  if(proxy){
+    const r=await fetch('/api/upload',{method:'POST',
+      headers:{'Content-Type':file.type||'video/mp4','X-Filename':file.name},body:file});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(errMsg(d,r.status));
+    return d}
+  const fd=new FormData();
+  fd.append('purpose','input');           // purpose MUST precede file
+  fd.append('file',file,file.name);
+  const r=await fetch(API+'/files',{method:'POST',
+    headers:{'Authorization':'Bearer '+key()},body:fd});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(errMsg(d,r.status));
+  return d}
+
+async function run(input,name){
+  // input: {file_id} after upload, or {url} for the sample
+  setStatus('Translating with iris.5.glance…');
+  const tr=await apiJson('POST',proxy?'/translations':'/sign/translations',
+    proxy?{file_id:input.file_id,model:'iris.5.glance'}
+         :{input,model:'iris.5.glance',response_format:'srt'});
+  translationId=tr.id;
+  let job=tr;
+  while(job.status!=='completed'){
+    if(job.status==='failed')throw new Error('Translation failed: '+errMsg(job,''));
+    setStatus('Translation '+job.status+'…');
+    await sleep(4000);
+    job=await apiJson('GET',(proxy?'/translations/':'/sign/translations/')+translationId);
+  }
+  show(job,name);saveHistory(name,job);setStatus('Done.');
+}
+async function start(file){
+  try{
+    $('player').src=URL.createObjectURL(file);$('player').hidden=false;
+    setStatus('Uploading…');
+    const f=await uploadFile(file);
+    const fileId=f.id;
+    let st=f.status;
+    setStatus('Processing video…');
+    while(st!=='ready'){
+      if(st==='rejected')throw new Error('Video rejected: '+errMsg(f,'unknown reason'));
+      await sleep(3000);
+      const cur=await apiJson('GET','/files/'+fileId);st=cur.status;
+      if(st==='rejected')throw new Error('Video rejected: '+errMsg(cur,'unknown reason'));
+    }
+    await run({file_id:fileId},file.name);
+  }catch(e){setStatus('Error: '+e.message)}
+}
+$('sample').onclick=async()=>{
+  try{
+    $('player').src=SAMPLE;$('player').hidden=false;
+    if(proxy){ // proxy only takes file_id: fetch sample then upload it
+      setStatus('Fetching sample…');
+      const blob=await (await fetch(SAMPLE)).blob();
+      return start(new File([blob],'sample-asl.mp4',{type:'video/mp4'}));
+    }
+    await run({url:SAMPLE},'sample-asl.mp4');
+  }catch(e){setStatus('Error: '+e.message)}};
+
+const drop=$('drop'),fileInput=$('file');
+drop.onclick=()=>fileInput.click();
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');if(e.dataTransfer.files[0])start(e.dataTransfer.files[0])};
+fileInput.onchange=()=>{if(fileInput.files[0])start(fileInput.files[0])};
+
+function show(job,name){
+  $('result').hidden=false;
+  $('fulltext').textContent=job.text||'';
+  segments=(job.segments||[]).map(s=>({id:s.id,start:s.start,end:s.end,text:s.text}));
+  captionUrl=(job.caption_file&&job.caption_file.url)||null;
+  $('dlOrig').hidden=!captionUrl;
+  const box=$('segments');box.innerHTML='';
+  segments.forEach((s,i)=>{
+    const row=document.createElement('div');row.className='seg';row.dataset.i=i;
+    const t=document.createElement('time');t.textContent=fmt(s.start);
+    t.title='Jump to this moment';
+    t.onclick=()=>{const v=$('player');v.currentTime=s.start;v.play()};
+    const ta=document.createElement('textarea');ta.value=s.text;ta.rows=2;
+    ta.oninput=()=>{segments[i].text=ta.value};
+    const up=document.createElement('button');up.textContent='👍';
+    const dn=document.createElement('button');dn.textContent='👎';
+    up.onclick=()=>feedback(s,'good',up);
+    dn.onclick=()=>feedback(s,'bad',dn);
+    row.append(t,ta,up,dn);box.append(row);
+  });
+}
+async function feedback(seg,rating,btn){
+  try{
+    if(proxy)await apiJson('POST','/feedback',
+      {segment_id:seg.id,rating,correction:seg.text});
+    else await apiJson('POST','/feedback',
+      {segment_id:seg.id,rating,correction:seg.text});
+    btn.textContent+=' ✓'}
+  catch(e){btn.title='Feedback failed: '+e.message;btn.textContent+=' ✗'}
+}
+$('player').ontimeupdate=()=>{
+  const now=$('player').currentTime;
+  document.querySelectorAll('.seg').forEach(el=>{
+    const s=segments[+el.dataset.i];
+    el.classList.toggle('active',!!s&&now>=s.start&&now<s.end)});
+};
+function fmt(sec){const m=Math.floor(sec/60),s=(sec%60).toFixed(1).padStart(4,'0');return m+':'+s}
+function srtTime(sec){const h=String(Math.floor(sec/3600)).padStart(2,'0'),
+  m=String(Math.floor(sec%3600/60)).padStart(2,'0'),
+  s=String(Math.floor(sec%60)).padStart(2,'0'),
+  ms=String(Math.round(sec%1*1000)).padStart(3,'0');return `${h}:${m}:${s},${ms}`}
+function buildSrt(){return segments.map((s,i)=>
+  `${i+1}\n${srtTime(s.start)} --> ${srtTime(s.end)}\n${s.text}\n`).join('\n')}
+$('dlSrt').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([buildSrt()],{type:'text/plain'}));
+  a.download='signcaption.srt';a.click()};
+$('dlOrig').onclick=()=>{if(captionUrl)window.open(captionUrl,'_blank')};
+
+function saveHistory(name,job){
+  const h=JSON.parse(localStorage.getItem('signcaption')||'[]');
+  h.unshift({name,at:new Date().toISOString(),text:job.text,segments:job.segments});
+  localStorage.setItem('signcaption',JSON.stringify(h.slice(0,20)));renderHistory()}
+function renderHistory(){
+  const h=JSON.parse(localStorage.getItem('signcaption')||'[]');
+  $('history').innerHTML='';
+  h.forEach(item=>{const li=document.createElement('li');
+    li.textContent=item.name+' — '+new Date(item.at).toLocaleString();
+    li.onclick=()=>show(item,item.name);$('history').append(li)})}
+renderHistory();checkProxy();
+</script></body></html>
